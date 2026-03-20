@@ -1,0 +1,324 @@
+name: Build Flutter SDK for Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      flutter_version:
+        description: >
+          Flutter version or channel: "stable", "beta", "main", or a tag like "3.29.2".
+          Leave empty to use config.toml default.
+        required: false
+        default: ""
+      lto:
+        description: "Enable LTO (smaller binary, much longer build)"
+        required: false
+        default: "false"
+        type: boolean
+
+env:
+  FLUTTER_STORAGE_BASE_URL: "https://storage.googleapis.com"
+  PUB_HOSTED_URL:           "https://pub.dartlang.org"
+
+jobs:
+  build:
+    name: Build Flutter Android SDK (ARM64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      # ── 1. Maximize disk space ──────────────────────────────────────────────
+      - name: Maximize build space
+        uses: easimon/maximize-build-space@v10
+        with:
+          root-reserve-mb: 10240
+          swap-size-mb: 4096
+          remove-dotnet: "true"
+          remove-haskell: "true"
+          remove-android: "true"
+          remove-codeql: "true"
+          remove-docker-images: "true"
+          build-mount-path: "/mnt/build"
+
+      # ── 2. Disk cleanup ─────────────────────────────────────────────────────
+      - name: Disk cleanup (phase 1 — rm before apt)
+        run: |
+          sudo systemctl stop docker.socket docker.service || true
+          sudo rm -rf \
+            /var/lib/docker /var/lib/containerd \
+            /var/lib/apt/lists/* /var/cache/apt/archives \
+            /usr/share/dotnet /usr/local/lib/android \
+            /opt/ghc /opt/hostedtoolcache \
+            /usr/local/share/boost /usr/share/swift \
+            /usr/local/julia* /usr/share/kotlinc \
+            /usr/local/lib/node_modules \
+            /usr/lib/google-cloud-sdk /usr/lib/jvm \
+            /usr/share/gradle* /usr/share/miniconda \
+            /usr/local/aws-cli /usr/local/aws-sam-cli /tmp/*
+          echo "=== Disk after phase-1 ==="
+          df -h
+
+      - name: Disk cleanup (phase 2 — apt purge)
+        run: |
+          sudo apt-get update -qq 2>/dev/null || true
+          sudo apt-get purge -y --auto-remove \
+            '^llvm-.*' '^libllvm.*' '^php.*' '^mongodb.*' '^mysql.*' \
+            '^postgresql.*' '^dotnet-.*' '^aspnetcore-.*' \
+            azure-cli google-chrome-stable firefox powershell snapd \
+            google-cloud-cli || true
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+          echo "=== Disk after phase-2 ==="
+          df -h
+
+      # ── 3. Checkout ─────────────────────────────────────────────────────────
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ── 4. Redirect large dirs to /mnt/build (BEFORE clone) ─────────────────
+      - name: Redirect large dirs → /mnt/build
+        run: |
+          mkdir -p /mnt/build/flutter /mnt/build/sysroot /mnt/build/dist
+          ln -s /mnt/build/flutter  "$GITHUB_WORKSPACE/flutter"
+          ln -s /mnt/build/sysroot  "$GITHUB_WORKSPACE/sysroot"
+          ln -s /mnt/build/dist     "$GITHUB_WORKSPACE/dist"
+          echo "=== Symlinks ==="
+          ls -la "$GITHUB_WORKSPACE/"
+          df -h
+
+      # ── 5. Patch build.py — fix _current_tag for empty symlink target ────────
+      - name: Patch build.py
+        run: |
+          sed -i \
+            's/except git\.exc\.GitCommandError:/except (git.exc.GitCommandError, git.exc.InvalidGitRepositoryError):/' \
+            build.py
+          grep -n "except.*GitCommandError" build.py
+
+      # ── 6. Patch config.toml — ensure all sysroot proto packages present ─────
+      - name: Patch config.toml (ensure x11proto packages)
+        run: |
+          # Only add if not already there
+          if ! grep -q "x11proto-dev" config.toml; then
+            sed -i 's|"libx11-dev",|"libx11-dev",\n  "x11proto-dev",\n  "x11proto-core-dev",\n  "x11proto-kb-dev",\n  "x11proto-input-dev",\n  "x11proto-fixes-dev",|' config.toml
+          fi
+          echo "Proto packages in config:"
+          grep "proto" config.toml || true
+
+      # ── 7. System dependencies ───────────────────────────────────────────────
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            git curl wget ca-certificates \
+            ninja-build \
+            libfreetype-dev \
+            python3 python3-pip \
+            dpkg patchelf pkg-config \
+            zstd \
+            binutils-aarch64-linux-gnu \
+            gcc-aarch64-linux-gnu \
+            g++-aarch64-linux-gnu
+
+      # ── 8. Python dependencies ───────────────────────────────────────────────
+      - name: Install Python requirements
+        run: pip install -r requirements.txt
+
+      # ── 9. Setup depot_tools ─────────────────────────────────────────────────
+      - name: Setup depot_tools
+        run: |
+          git clone --depth=1 \
+            https://chromium.googlesource.com/chromium/tools/depot_tools.git \
+            /mnt/build/depot_tools
+          echo "/mnt/build/depot_tools" >> $GITHUB_PATH
+          echo "DEPOT_TOOLS=/mnt/build/depot_tools" >> $GITHUB_ENV
+
+      # ── 10. Resolve Flutter version ──────────────────────────────────────────
+      - name: Resolve Flutter version
+        id: version
+        run: |
+          INPUT="${{ github.event.inputs.flutter_version }}"
+          VERSION=$(python3 build.py resolve_version --version="$INPUT")
+          echo "FLUTTER_VERSION=$VERSION" >> $GITHUB_OUTPUT
+          echo "Resolved: $VERSION"
+
+      # ── 11. Cache gclient engine deps ────────────────────────────────────────
+      - name: Cache engine deps (gclient)
+        id: cache-engine
+        uses: actions/cache@v4
+        with:
+          path: |
+            flutter/engine
+            flutter/.pub-preload-cache
+          key: engine-android-${{ steps.version.outputs.FLUTTER_VERSION }}-${{ runner.os }}
+          restore-keys: |
+            engine-android-${{ steps.version.outputs.FLUTTER_VERSION }}-
+
+      # ── 12. Clone Flutter ────────────────────────────────────────────────────
+      - name: Clone Flutter
+        run: |
+          python3 build.py clone --version="${{ steps.version.outputs.FLUTTER_VERSION }}"
+          echo "=== Disk after clone ===" && df -h
+
+      # ── 13. gclient sync ─────────────────────────────────────────────────────
+      - name: Sync engine dependencies (gclient)
+        if: steps.cache-engine.outputs.cache-hit != 'true'
+        run: |
+          python3 build.py sync
+          echo "Stripping .git from third-party deps..."
+          find flutter/engine/src/third_party -maxdepth 3 -name ".git" \
+            -exec rm -rf {} + 2>/dev/null || true
+          find flutter/engine/src/flutter/third_party -maxdepth 3 -name ".git" \
+            -exec rm -rf {} + 2>/dev/null || true
+          echo "=== Disk after sync ===" && df -h
+
+      # ── 14. Install ARM64 sysroot ────────────────────────────────────────────
+      - name: Install ARM64 sysroot
+        run: |
+          python3 build.py install_sysroot --arch=arm64
+          echo "=== Disk after sysroot ===" && df -h
+
+      # ── 15. Export PKG_CONFIG for sysroot ────────────────────────────────────
+      - name: Export PKG_CONFIG env (ARM64 sysroot)
+        run: |
+          ARCH="arm64"
+          SYSROOT=""
+          ENGINE_LINUX="flutter/engine/src/build/linux"
+          for NAME in "debian_bullseye_${ARCH}-sysroot" "debian_bookworm_${ARCH}-sysroot"; do
+            CANDIDATE="$ENGINE_LINUX/$NAME"
+            if [ -d "$CANDIDATE" ] && [ "$(ls -A "$CANDIDATE" 2>/dev/null)" ]; then
+              SYSROOT="$(realpath "$CANDIDATE")"
+              echo "Engine sysroot: $SYSROOT"; break
+            fi
+          done
+          if [ -z "$SYSROOT" ] && [ -d "sysroot/$ARCH" ]; then
+            SYSROOT="$(realpath "sysroot/$ARCH")"
+            echo "Fallback sysroot: $SYSROOT"
+          fi
+          [ -z "$SYSROOT" ] && echo "ERROR: sysroot not found" && exit 1
+
+          TRIPLET="aarch64-linux-gnu"
+          PKG_LIBDIR="${SYSROOT}/usr/lib/${TRIPLET}/pkgconfig"
+          PKG_LIBDIR="${PKG_LIBDIR}:${SYSROOT}/usr/lib/pkgconfig"
+          PKG_LIBDIR="${PKG_LIBDIR}:${SYSROOT}/usr/share/pkgconfig"
+
+          echo "PKG_CONFIG_SYSROOT_DIR=$SYSROOT" >> $GITHUB_ENV
+          echo "PKG_CONFIG_LIBDIR=$PKG_LIBDIR"   >> $GITHUB_ENV
+
+          # Fail fast if critical .pc files are missing
+          MISSING=0
+          for PC in x11 xproto kbproto gtk+-3.0 fontconfig; do
+            if find "$SYSROOT" -name "${PC}.pc" -quit 2>/dev/null | grep -q .; then
+              echo "OK: ${PC}.pc"
+            else
+              echo "MISSING: ${PC}.pc"; MISSING=1
+            fi
+          done
+          [ "$MISSING" = "1" ] && echo "ERROR: missing .pc files" && exit 1
+
+      # ── 16. Configure + Build + Assemble + Package (per-runtime with cleanup) ─
+      - name: Build engine (release)
+        run: |
+          ARCH="arm64"
+          LTO="${{ github.event.inputs.lto || 'false' }}"
+
+          echo "━━━━━━ Configure ━━━━━━"
+          python3 build.py configure --arch="$ARCH" --runtimes=release --lto="$LTO"
+
+          echo "━━━━━━ Build ━━━━━━" && df -h
+          python3 build.py build --arch="$ARCH" --runtimes=release
+
+          echo "━━━━━━ Assemble ━━━━━━"
+          python3 build.py assemble --arch="$ARCH" --runtimes=release
+
+          # Delete ninja intermediates ASAP
+          rm -rf flutter/engine/src/out/linux_release_arm64
+          echo "=== Disk after cleanup ===" && df -h
+
+      # ── 17. Compile flutter_tool binary (triggers dart AOT compile) ──────────
+      - name: Compile flutter_tool binary
+        run: |
+          export FLUTTER_ROOT="$(realpath flutter)"
+          export CI=true
+          export PUB_CACHE="$FLUTTER_ROOT/.pub-cache"
+          # Run flutter --version to trigger dart AOT compilation of flutter_tool
+          flutter/bin/flutter --version
+          echo "flutter_tool location:"
+          find flutter/bin/cache -name "flutter_tool" -type f 2>/dev/null || echo "Not found yet"
+          ls -lh flutter/bin/cache/flutter_tool 2>/dev/null || true
+          echo "=== Disk ===" && df -h
+
+      # ── 18. Package for Android ──────────────────────────────────────────────
+      - name: Package for Android
+        id: package
+        run: |
+          VERSION="${{ steps.version.outputs.FLUTTER_VERSION }}"
+          python3 build.py package_for_android \
+            --version="$VERSION" \
+            --arch=arm64
+
+          echo "=== dist/ contents ==="
+          ls -lh dist/
+
+          echo "FLUTTER_VERSION=$VERSION" >> $GITHUB_OUTPUT
+
+      # ── 19. Disk check ───────────────────────────────────────────────────────
+      - name: Final disk check
+        run: df -h
+
+      # ── 20. Upload artifacts ─────────────────────────────────────────────────
+      - name: Upload Android SDK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: flutter-android-sdk-${{ steps.version.outputs.FLUTTER_VERSION }}-arm64
+          path: dist/
+          compression-level: 0    # already zstd compressed
+          retention-days: 14
+
+      # ── 21. GitHub Release ───────────────────────────────────────────────────
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "android-sdk-${{ steps.version.outputs.FLUTTER_VERSION }}-arm64"
+          name: "Flutter ${{ steps.version.outputs.FLUTTER_VERSION }} — Android SDK (ARM64)"
+          body: |
+            ## Flutter SDK for Android APK — ARM64
+
+            **Flutter version:** `${{ steps.version.outputs.FLUTTER_VERSION }}`
+            **Target:** Android ARM64 (API 26+)
+
+            ### Files
+
+            | File | Purpose |
+            |---|---|
+            | `libflutter_tool.so` | Flutter CLI binary — copy to `jniLibs/arm64-v8a/` |
+            | `libdart.so` | Dart VM binary — copy to `jniLibs/arm64-v8a/` |
+            | `flutter_sdk.tar.zst` | Remaining SDK files — copy to `assets/` |
+            | `sdk_version.txt` | Version stamp for `SdkInstaller.kt` |
+
+            ### Usage with flutter-android-sdk-apk
+
+            ```bash
+            # 1. Download and extract the release assets
+            mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/assets
+
+            # 2. Copy .so files
+            cp libflutter_tool.so app/src/main/jniLibs/arm64-v8a/
+            cp libdart.so         app/src/main/jniLibs/arm64-v8a/
+
+            # 3. Copy SDK archive
+            cp flutter_sdk.tar.zst app/src/main/assets/
+            cp sdk_version.txt     app/src/main/assets/
+
+            # 4. Build the APK
+            ./gradlew assembleRelease
+            ```
+
+            > **Note:** `android:extractNativeLibs="true"` must be set in
+            > `AndroidManifest.xml` so `.so` files are unpacked with exec permission.
+          files: |
+            dist/libflutter_tool.so
+            dist/libdart.so
+            dist/flutter_sdk.tar.zst
+            dist/sdk_version.txt
+          make_latest: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
